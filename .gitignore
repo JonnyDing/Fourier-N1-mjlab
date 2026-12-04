@@ -17,3 +17,6 @@ benchmark_results/
 # Documentation outputs.
 **/_build/*
 **/generated/*
+MJMODEL.TXT
+motion.mp4
+.idea/
