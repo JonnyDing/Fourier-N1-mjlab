@@ -22,7 +22,6 @@ sim_data = "/home/djw/Desktop/mjlab/log_data/tau_obs_combined.csv"
 real_data = "/home/djw/Desktop/mjlab/sim2sim/Fourier_mini/sim2real_gap/kick.csv"
 sim_df = pd.read_csv(sim_data)
 real_df = pd.read_csv(real_data)
-import ipdb; ipdb.set_trace()
 
 # ======================
 # 1️⃣ 定义列区间映射

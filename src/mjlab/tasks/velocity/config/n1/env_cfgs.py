@@ -181,9 +181,7 @@ def fourier_n1_flat_env_cfg(
   play: bool = False,
 ) -> ManagerBasedRlEnvCfg:
   """Create Fourier N1 flat terrain velocity configuration."""
-  cfg = fourier_n1_rough_env_cfg(
-    has_state_estimation=has_state_estimation, play=play
-  )
+  cfg = fourier_n1_rough_env_cfg(has_state_estimation=has_state_estimation, play=play)
 
   # Switch to flat terrain.
   assert cfg.scene.terrain is not None

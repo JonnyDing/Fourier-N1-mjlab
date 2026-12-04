@@ -149,11 +149,11 @@ HOME_KEYFRAME = EntityCfg.InitialStateCfg(
     ".*_ankle_pitch_joint": -0.2468,
     "left_shoulder_pitch_joint": -0.82,
     "left_shoulder_roll_joint": 0.50,
-    "left_shoulder_yaw_joint":  -0.43,
+    "left_shoulder_yaw_joint": -0.43,
     "left_elbow_pitch_joint": -0.35,
     "right_shoulder_pitch_joint": -0.58,
     "right_shoulder_roll_joint": -0.40,
-    "right_shoulder_yaw_joint":  0.62,
+    "right_shoulder_yaw_joint": 0.62,
     "right_elbow_pitch_joint": -0.35,
   },
   joint_vel={".*": 0.0},
@@ -167,11 +167,11 @@ KNEES_BENT_KEYFRAME = EntityCfg.InitialStateCfg(
     ".*_ankle_pitch_joint": -0.2468,
     "left_shoulder_pitch_joint": -0.82,
     "left_shoulder_roll_joint": 0.50,
-    "left_shoulder_yaw_joint":  -0.43,
+    "left_shoulder_yaw_joint": -0.43,
     "left_elbow_pitch_joint": -0.35,
     "right_shoulder_pitch_joint": -0.58,
     "right_shoulder_roll_joint": -0.40,
-    "right_shoulder_yaw_joint":  0.62,
+    "right_shoulder_yaw_joint": 0.62,
     "right_elbow_pitch_joint": -0.35,
   },
   joint_vel={".*": 0.0},
@@ -223,10 +223,9 @@ N1_ARTICULATION = EntityArticulationInfoCfg(
     N1_ACTUATOR_6043E,
     N1_ACTUATOR_4530E,
   ),
-  
   soft_joint_pos_limit_factor=0.9,
 )
-# import ipdb; ipdb.set_trace() 
+
 
 def get_n1_robot_cfg() -> EntityCfg:
   """Get a fresh G1 robot configuration instance.

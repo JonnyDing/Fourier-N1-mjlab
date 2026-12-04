@@ -11,6 +11,7 @@ import tyro
 import mjlab
 from mjlab.scripts.play import PlayConfig, run_play
 
+
 def main() -> None:
   """Run demo with pretrained tracking policy."""
   print("🎮 Setting up MJLab demo with pretrained tracking policy...")
@@ -37,6 +38,7 @@ def main() -> None:
     config=mjlab.TYRO_FLAGS,
   )
   run_play("Mjlab-Tracking-Flat-Fourier-N1-No-State-Estimation", args)
+
 
 if __name__ == "__main__":
   main()

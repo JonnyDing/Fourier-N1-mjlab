@@ -38,9 +38,9 @@ DAMPING_RATIO = 2.0
 
 # Armature values estimated based on gear ratios and typical motor characteristics
 # These values can be tuned based on real hardware testing
-ARMATURE_X6 = 0.005    # Small motor for ankle joints
-ARMATURE_X12 = 0.030   # Medium motor for hip roll/yaw and knee
-ARMATURE_X15 = 0.050   # Larger motor for hip pitch
+ARMATURE_X6 = 0.005  # Small motor for ankle joints
+ARMATURE_X12 = 0.030  # Medium motor for hip roll/yaw and knee
+ARMATURE_X15 = 0.050  # Larger motor for hip pitch
 
 # Compute stiffness: k = I * ω_n²
 STIFFNESS_X6 = ARMATURE_X6 * NATURAL_FREQ**2
@@ -95,7 +95,7 @@ HEIMA_ACTUATOR_ANKLE = BuiltinPositionActuatorCfg(
   effort_limit=48.0 * 2,  # 2 motors in parallel
   armature=ARMATURE_X6 * 2,
 )
-import ipdb;ipdb.set_trace()
+
 ##
 # Keyframe config.
 ##
@@ -167,7 +167,7 @@ def get_heima_robot_cfg() -> EntityCfg:
   Returns a new EntityCfg instance each time to avoid mutation issues when
   the config is shared across multiple places.
   """
-  
+
   return EntityCfg(
     init_state=HOME_KEYFRAME,
     collisions=(FULL_COLLISION,),
@@ -185,7 +185,9 @@ for a in HEIMA_ARTICULATION.actuators:
   assert e is not None
   for n in names:
     HEIMA_ACTION_SCALE[n] = 0.25 * e / s
-    print(f"Actuator with target_names_expr={names} has action scale {0.25 * e / s:.4f}")
+    print(
+      f"Actuator with target_names_expr={names} has action scale {0.25 * e / s:.4f}"
+    )
 
 if __name__ == "__main__":
   import mujoco.viewer as viewer
@@ -195,6 +197,3 @@ if __name__ == "__main__":
   robot = Entity(get_heima_robot_cfg())
 
   viewer.launch(robot.spec.compile())
-
-
-
