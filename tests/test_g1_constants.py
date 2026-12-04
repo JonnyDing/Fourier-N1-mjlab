@@ -80,14 +80,19 @@ def test_keyframe_joint_positions(g1_entity, g1_model) -> None:
 
 def test_foot_collision_geoms(g1_model) -> None:
   foot_pattern = r"^(left|right)_foot[1-7]_collision$"
+  # This fork retunes G1 foot friction to 0.8 (see g1_constants.FULL_COLLISION),
+  # so compare against the configured value instead of hardcoding MuJoCo's
+  # upstream default.
+  expected_friction = g1_constants.FULL_COLLISION.friction[foot_pattern][0]
   for i in range(g1_model.ngeom):
     geom = g1_model.geom(i)
     geom_name = geom.name
-    # Foot collision geoms should have condim=3, priority=1, and friction=0.6.
+    # Foot collision geoms should have condim=3, priority=1, and the
+    # configured foot friction.
     if re.match(foot_pattern, geom_name):
       assert geom.condim == 3
       assert geom.priority == 1
-      assert geom.friction[0] == 0.6
+      assert geom.friction[0] == expected_friction
 
 
 def test_non_foot_collision_geoms(g1_model) -> None:

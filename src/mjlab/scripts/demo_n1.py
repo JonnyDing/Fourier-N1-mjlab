@@ -8,6 +8,7 @@ and launches an interactive viewer with a humanoid robot performing a cartwheel.
 
 import tyro
 
+import mjlab
 from mjlab.scripts.play import PlayConfig, run_play
 
 def main() -> None:
@@ -33,6 +34,7 @@ def main() -> None:
       viewer="viser",
       _demo_mode=True,
     ),
+    config=mjlab.TYRO_FLAGS,
   )
   run_play("Mjlab-Tracking-Flat-Fourier-N1-No-State-Estimation", args)
 
