@@ -3,25 +3,56 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Literal, Tuple
+from typing import TYPE_CHECKING
 
 import torch
 
-from mjlab.entity import Entity, EntityIndexing
-from mjlab.managers.event_manager import requires_model_fields
+from mjlab.entity import Entity
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import (
+  quat_apply,
   quat_from_euler_xyz,
   quat_mul,
-  sample_gaussian,
-  sample_log_uniform,
   sample_uniform,
 )
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
+_SE3_KEYS = ("x", "y", "z", "roll", "pitch", "yaw")
+
+
+def _sample_se3_range(
+  range_dict: dict[str, tuple[float, float]] | None,
+  shape: tuple[int, ...],
+  device: str,
+) -> torch.Tensor:
+  """Sample uniform ``[x, y, z, roll, pitch, yaw]`` offsets.
+
+  ``range_dict`` maps any subset of those keys to ``(min, max)`` ranges; missing
+  keys default to ``(0.0, 0.0)`` (no offset). ``None`` is treated as empty. The
+  returned tensor has the requested ``shape`` whose last dimension must be 6.
+  """
+  range_dict = range_dict or {}
+  range_list = [range_dict.get(key, (0.0, 0.0)) for key in _SE3_KEYS]
+  ranges = torch.tensor(range_list, device=device)
+  return sample_uniform(ranges[:, 0], ranges[:, 1], shape, device=device)
+
+
+def resolve_env_ids(
+  env: ManagerBasedRlEnv, env_ids: torch.Tensor | None
+) -> torch.Tensor:
+  """Return ``env_ids`` unchanged, or all environment indices if ``None``.
+
+  Event functions receive ``env_ids=None`` to mean "all environments" (a full
+  reset, or a global-time interval term). This normalizes that sentinel to a
+  concrete index tensor so the function body can assume a real ``torch.Tensor``.
+  """
+  if env_ids is None:
+    return torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  return env_ids
 
 
 def randomize_terrain(env: ManagerBasedRlEnv, env_ids: torch.Tensor | None) -> None:
@@ -30,8 +61,7 @@ def randomize_terrain(env: ManagerBasedRlEnv, env_ids: torch.Tensor | None) -> N
   This picks a random terrain type (column) and difficulty level (row) for each
   environment. Useful for play/evaluation mode to test on varied terrains.
   """
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  env_ids = resolve_env_ids(env, env_ids)
 
   terrain = env.scene.terrain
   if terrain is not None:
@@ -49,8 +79,7 @@ def reset_scene_to_default(
 
   Automatically applies env_origins offset to position all entities correctly.
   """
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  env_ids = resolve_env_ids(env, env_ids)
 
   for entity in env.scene.entities.values():
     if not isinstance(entity, Entity):
@@ -106,19 +135,12 @@ def reset_root_state_uniform(
     velocity_range: Velocity range (only used for floating-base entities).
     asset_cfg: Asset configuration.
   """
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  env_ids = resolve_env_ids(env, env_ids)
 
   asset: Entity = env.scene[asset_cfg.name]
 
   # Pose.
-  range_list = [
-    pose_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z", "roll", "pitch", "yaw"]
-  ]
-  ranges = torch.tensor(range_list, device=env.device)
-  pose_samples = sample_uniform(
-    ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=env.device
-  )
+  pose_samples = _sample_se3_range(pose_range, (len(env_ids), 6), env.device)
 
   # Fixed-based entities with mocap=True.
   if asset.is_fixed_base:
@@ -158,16 +180,7 @@ def reset_root_state_uniform(
   orientations = quat_mul(root_states[:, 3:7], orientations_delta)
 
   # Velocities.
-  if velocity_range is None:
-    velocity_range = {}
-  range_list = [
-    velocity_range.get(key, (0.0, 0.0))
-    for key in ["x", "y", "z", "roll", "pitch", "yaw"]
-  ]
-  ranges = torch.tensor(range_list, device=env.device)
-  vel_samples = sample_uniform(
-    ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=env.device
-  )
+  vel_samples = _sample_se3_range(velocity_range, (len(env_ids), 6), env.device)
   velocities = root_states[:, 7:13] + vel_samples
 
   asset.write_root_link_pose_to_sim(
@@ -200,8 +213,7 @@ def reset_root_state_from_flat_patches(
     velocity_range: Optional velocity range (floating-base only).
     asset_cfg: Asset configuration.
   """
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  env_ids = resolve_env_ids(env, env_ids)
 
   terrain = env.scene.terrain
   if terrain is None or patch_name not in terrain.flat_patches:
@@ -231,15 +243,7 @@ def reset_root_state_from_flat_patches(
   root_states = default_root_state[env_ids].clone()
 
   # Apply optional pose range offset.
-  if pose_range is None:
-    pose_range = {}
-  range_list = [
-    pose_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z", "roll", "pitch", "yaw"]
-  ]
-  ranges = torch.tensor(range_list, device=env.device)
-  pose_samples = sample_uniform(
-    ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=env.device
-  )
+  pose_samples = _sample_se3_range(pose_range, (len(env_ids), 6), env.device)
 
   # Position: flat patch position + optional offset. Use patch z instead of default.
   final_positions = positions.clone()
@@ -263,16 +267,7 @@ def reset_root_state_from_flat_patches(
     return
 
   # Velocities.
-  if velocity_range is None:
-    velocity_range = {}
-  vel_range_list = [
-    velocity_range.get(key, (0.0, 0.0))
-    for key in ["x", "y", "z", "roll", "pitch", "yaw"]
-  ]
-  vel_ranges = torch.tensor(vel_range_list, device=env.device)
-  vel_samples = sample_uniform(
-    vel_ranges[:, 0], vel_ranges[:, 1], (len(env_ids), 6), device=env.device
-  )
+  vel_samples = _sample_se3_range(velocity_range, (len(env_ids), 6), env.device)
   velocities = root_states[:, 7:13] + vel_samples
 
   asset.write_root_link_pose_to_sim(
@@ -288,8 +283,7 @@ def reset_joints_by_offset(
   velocity_range: tuple[float, float],
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  env_ids = resolve_env_ids(env, env_ids)
 
   asset: Entity = env.scene[asset_cfg.name]
   default_joint_pos = asset.data.default_joint_pos
@@ -321,28 +315,60 @@ def reset_joints_by_offset(
 
 def push_by_setting_velocity(
   env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor,
+  env_ids: torch.Tensor | None,
   velocity_range: dict[str, tuple[float, float]],
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
+  """Push an entity by overwriting its root velocity with a sampled offset.
+
+  This is an *instantaneous, mass-independent* kick: it adds a uniformly sampled
+  delta directly to the root velocity, ignoring inertia and contact dynamics. It
+  is the cheapest disturbance and the standard locomotion "push the robot" term.
+  Use with ``mode="interval"``.
+
+  For force-based disturbances that respect the entity's dynamics, see
+  :func:`apply_external_force_torque` (a constant wrench you manage yourself) or
+  :class:`apply_body_impulse` (transient, self-managing impulses).
+  """
+  env_ids = resolve_env_ids(env, env_ids)
   asset: Entity = env.scene[asset_cfg.name]
   vel_w = asset.data.root_link_vel_w[env_ids]
-  range_list = [
-    velocity_range.get(key, (0.0, 0.0))
-    for key in ["x", "y", "z", "roll", "pitch", "yaw"]
-  ]
-  ranges = torch.tensor(range_list, device=env.device)
-  vel_w += sample_uniform(ranges[:, 0], ranges[:, 1], vel_w.shape, device=env.device)
+  vel_w += _sample_se3_range(velocity_range, vel_w.shape, env.device)
   asset.write_root_link_velocity_to_sim(vel_w, env_ids=env_ids)
 
 
 def apply_external_force_torque(
   env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor,
+  env_ids: torch.Tensor | None,
   force_range: tuple[float, float],
   torque_range: tuple[float, float],
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
+  """Apply a single *constant* external wrench to bodies.
+
+  Samples a force and torque once and writes them to ``xfrc_applied``. The wrench
+  is **stateless and never expires**: MuJoCo holds it constant on every physics
+  step until something overwrites or zeroes it. There is no duration, cooldown,
+  or auto-clear.
+
+  **When to use this vs.** :class:`apply_body_impulse`:
+
+  - Use ``apply_external_force_torque`` for a *steady, episode-long* disturbance
+    such as a fixed payload, a constant wind, or a sustained load. The intended
+    pattern is ``mode="reset"``: re-randomize the wrench each episode so it holds
+    for that episode's duration. Because it never turns itself off, **you are
+    responsible for clearing or overwriting it** (e.g. via the next reset). It is
+    *not* suited to transient bumps on its own.
+
+  - Use :class:`apply_body_impulse` for *transient, repeated, randomized*
+    disturbances during an episode (bumps, gusts, collisions). It runs a full
+    cooldown -> trigger -> sustain -> expire lifecycle per environment, zeroing
+    the wrench automatically when each impulse ends, and ticks on ``mode="step"``.
+
+  For an instantaneous, mass-independent kick instead of a force, see
+  :func:`push_by_setting_velocity`.
+  """
+  env_ids = resolve_env_ids(env, env_ids)
   asset: Entity = env.scene[asset_cfg.name]
   num_bodies = (
     len(asset_cfg.body_ids)
@@ -357,574 +383,223 @@ def apply_external_force_torque(
   )
 
 
-##
-# Domain randomization
-##
+class apply_body_impulse:
+  """Apply random impulses to bodies for a sampled duration.
 
-# TODO: https://github.com/mujocolab/mjlab/issues/38
+  Simulates transient external disturbances such as bumps, wind gusts, or
+  collisions with unseen objects. A constant force/torque wrench is applied
+  to one or more bodies for a randomly sampled duration, followed by a
+  cooldown period of silence before the next impulse.
 
+  **Lifecycle of a single impulse:**
 
-@dataclass
-class FieldSpec:
-  """Specification for how to handle a particular field."""
+  1. **Cooldown.** The event is idle for a random duration sampled from ``cooldown_s``.
+    No force is applied.
+  2. **Trigger.** A force vector is sampled uniformly per component from ``force_range``
+    and written to ``xfrc_applied`` on the selected bodies.
+  3. **Sustain.** The force is held constant for a random duration sampled from
+    ``duration_s``.
+  4. **Expire.** The force is zeroed and the cooldown restarts at step 1.
 
-  entity_type: Literal["dof", "joint", "body", "geom", "site", "actuator"]
-  use_address: bool = False  # True for fields that need address (q_adr, v_adr)
-  default_axes: list[int] | None = None
-  valid_axes: list[int] | None = None
+  Each environment runs its own independent timer so impulses are decorrelated across
+  the batch.
 
+  **Application point.** By default, forces act at each body's center of mass.
+  ``body_point_offset`` shifts the application point in the body's local frame, for
+  example ``(0, 0, 0.1)`` for 10 cm above the CoM. The offset produces additional
+  torque via the cross product ``offset x force``, causing the body to tip rather than
+  just translate. This is analogous to choosing where on the body an external push is
+  applied.
 
-FIELD_SPECS = {
-  # Dof - uses addresses.
-  "dof_armature": FieldSpec("dof", use_address=True),
-  "dof_frictionloss": FieldSpec("dof", use_address=True),
-  "dof_damping": FieldSpec("dof", use_address=True),
-  # Joint - uses IDs directly.
-  "jnt_range": FieldSpec("joint"),
-  "jnt_stiffness": FieldSpec("joint"),
-  # Body - uses IDs directly.
-  "body_mass": FieldSpec("body"),
-  "body_ipos": FieldSpec("body", default_axes=[0, 1, 2]),
-  "body_iquat": FieldSpec("body", default_axes=[0, 1, 2, 3]),
-  "body_inertia": FieldSpec("body"),
-  "body_pos": FieldSpec("body", default_axes=[0, 1, 2]),
-  "body_quat": FieldSpec("body", default_axes=[0, 1, 2, 3]),
-  # Geom - uses IDs directly.
-  "geom_friction": FieldSpec("geom", default_axes=[0], valid_axes=[0, 1, 2]),
-  "geom_pos": FieldSpec("geom", default_axes=[0, 1, 2]),
-  "geom_quat": FieldSpec("geom", default_axes=[0, 1, 2, 3]),
-  "geom_rgba": FieldSpec("geom", default_axes=[0, 1, 2, 3]),
-  # Site - uses IDs directly.
-  "site_pos": FieldSpec("site", default_axes=[0, 1, 2]),
-  "site_quat": FieldSpec("site", default_axes=[0, 1, 2, 3]),
-  # Special case - uses address.
-  "qpos0": FieldSpec("joint", use_address=True),
-}
+  Use with ``mode="step"``.
 
-
-def randomize_field(
-  env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor | None,
-  field: str,
-  ranges: Tuple[float, float] | Dict[int, Tuple[float, float]],
-  distribution: Literal["uniform", "log_uniform", "gaussian"] = "uniform",
-  operation: Literal["add", "scale", "abs"] = "abs",
-  asset_cfg=None,
-  axes: list[int] | None = None,
-  shared_random: bool = False,
-):
-  """Unified model randomization function.
-
-  Args:
-    env: The environment.
-    env_ids: Environment IDs to randomize.
-    field: Field name (e.g., "geom_friction", "body_mass").
-    ranges: Either (min, max) for all axes, or {axis: (min, max)} for specific axes.
-    distribution: Distribution type.
-    operation: How to apply randomization. For "scale" and "add" operations,
-      values are computed from stored defaults (not current values) to prevent
-      accumulation when randomizing on reset.
-    asset_cfg: Asset configuration.
-    axes: Specific axes to randomize (overrides default_axes from field spec).
-    shared_random: If True, sample a single random value per environment and apply
-      it to all entities. Useful when multiple geometries should share the same
-      randomized value (e.g., all foot collision geoms sharing friction).
+  For a *constant* episode-long wrench instead of transient impulses, see
+  :func:`apply_external_force_torque`. For an instantaneous, mass-independent
+  velocity kick, see :func:`push_by_setting_velocity`.
   """
-  if field not in FIELD_SPECS:
-    raise ValueError(
-      f"Unknown field '{field}'. Supported fields: {list(FIELD_SPECS.keys())}"
+
+  @dataclass
+  class VizCfg:
+    """Arrow visualization settings for active impulse forces."""
+
+    rgba: tuple[float, float, float, float] = (0.9, 0.2, 0.8, 0.9)
+    """Arrow color (RGBA)."""
+    scale: float = 0.005
+    """Arrow length in meters per Newton of force."""
+    width: float = 0.015
+    """Arrow shaft width in meters."""
+    min_force: float = 1.0
+    """Minimum force magnitude (N) below which arrows are hidden."""
+
+  def __init__(self, cfg, env: ManagerBasedRlEnv):
+    self._asset: Entity = env.scene[cfg.params["asset_cfg"].name]
+    self._body_ids = cfg.params["asset_cfg"].body_ids
+    self._num_envs = env.num_envs
+    self._device = env.device
+    self._step_dt = env.step_dt
+    self._viz_cfg: apply_body_impulse.VizCfg = cfg.params.get(
+      "viz_cfg", apply_body_impulse.VizCfg()
+    )
+    offset = cfg.params.get("body_point_offset", None)
+    self._body_point_offset: torch.Tensor | None = (
+      torch.tensor(offset, device=self._device, dtype=torch.float32)
+      if offset is not None
+      else None
     )
 
-  spec = FIELD_SPECS[field]
-  asset_cfg = asset_cfg or _DEFAULT_ASSET_CFG
-  asset = env.scene[asset_cfg.name]
-
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
-  else:
-    env_ids = env_ids.to(env.device, dtype=torch.int)
-
-  model_field = getattr(env.sim.model, field)
-
-  entity_indices = _get_entity_indices(asset.indexing, asset_cfg, spec)
-
-  target_axes = _determine_target_axes(model_field, spec, axes, ranges)
-
-  axis_ranges = _prepare_axis_ranges(ranges, target_axes, field)
-
-  env_grid, entity_grid = torch.meshgrid(env_ids, entity_indices, indexing="ij")
-  indexed_data = model_field[env_grid, entity_grid]
-
-  # For scale/add operations, use stored default values to prevent accumulation.
-  if operation in ("scale", "add"):
-    default_field = env.sim.get_default_field(field)
-    base_values = default_field[entity_indices].unsqueeze(0).expand_as(indexed_data)
-  else:
-    base_values = indexed_data
-
-  if shared_random:
-    # Generate a single random value per environment and broadcast to all entities.
-    single_entity_values = base_values[:, :1]  # (num_envs, 1, ...)
-    random_values = _generate_random_values(
-      distribution,
-      axis_ranges,
-      single_entity_values,
-      target_axes,
-      env.device,
-      operation,
-    )
-    random_values = random_values.expand_as(base_values)
-  else:
-    random_values = _generate_random_values(
-      distribution, axis_ranges, base_values, target_axes, env.device, operation
+    self._num_bodies = (
+      len(self._body_ids)
+      if isinstance(self._body_ids, list)
+      else self._asset.num_bodies
     )
 
-  _apply_operation(
-    model_field, env_grid, entity_grid, base_values, random_values, operation
-  )
+    self._cooldown_s: tuple[float, float] = cfg.params["cooldown_s"]
+    self._time_remaining = torch.zeros(self._num_envs, device=self._device)
+    self._active = torch.zeros(self._num_envs, device=self._device, dtype=torch.bool)
+    # Pre-sample the initial cooldown so the first impulse is preceded by a cooldown
+    # rather than firing immediately at t=0.
+    self._interval_time_left = self._sample_cooldown(self._num_envs)
 
+  def _sample_cooldown(self, n: int) -> torch.Tensor:
+    low, high = self._cooldown_s
+    return sample_uniform(low, high, n, self._device)
 
-def _get_entity_indices(
-  indexing: EntityIndexing, asset_cfg, spec: FieldSpec
-) -> torch.Tensor:
-  match spec.entity_type:
-    case "dof":
-      return indexing.joint_v_adr[asset_cfg.joint_ids]
-    case "joint" if spec.use_address:
-      return indexing.joint_q_adr[asset_cfg.joint_ids]
-    case "joint":
-      return indexing.joint_ids[asset_cfg.joint_ids]
-    case "body":
-      return indexing.body_ids[asset_cfg.body_ids]
-    case "geom":
-      return indexing.geom_ids[asset_cfg.geom_ids]
-    case "site":
-      return indexing.site_ids[asset_cfg.site_ids]
-    case "actuator":
-      assert indexing.ctrl_ids is not None
-      return indexing.ctrl_ids[asset_cfg.actuator_ids]
-    case _:
-      raise ValueError(f"Unknown entity type: {spec.entity_type}")
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    force_range: tuple[float, float],
+    torque_range: tuple[float, float],
+    duration_s: tuple[float, float],
+    cooldown_s: tuple[float, float],
+    asset_cfg: SceneEntityCfg,
+    body_point_offset: tuple[float, float, float] | None = None,
+  ) -> None:
+    """Tick impulse state: expire old impulses, trigger new ones.
 
+    Args:
+      env: The environment instance.
+      env_ids: Unused (step events always operate on all envs).
+      force_range: ``(min, max)`` uniform range for each force component (N).
+      torque_range: ``(min, max)`` uniform range for each torque component (Nm).
+      duration_s: ``(min, max)`` uniform range for impulse duration in seconds.
+      cooldown_s: ``(min, max)`` uniform range for the cooldown between consecutive
+        impulses in seconds. Captured at init so the first impulse can be
+        preceded by a sampled cooldown; the kwarg passed here is unused.
+      asset_cfg: Entity and body selection. ``body_ids`` on the config selects which
+        bodies receive forces.
+      body_point_offset: Optional ``(x, y, z)`` offset in the body frame where the
+        force is applied. Generates additional torque via ``cross(offset, force)``.
+    """
+    del env, env_ids, asset_cfg, cooldown_s  # Unused at call time.
+    dt = self._step_dt
 
-def _determine_target_axes(
-  model_field,
-  spec: FieldSpec,
-  axes: list[int] | None,
-  ranges: Tuple[float, float] | Dict[int, Tuple[float, float]],
-) -> list[int]:
-  """Determine which axes to randomize."""
-  field_ndim = len(model_field.shape) - 1  # Subtract env dimension
+    # Decrement timers for active envs.
+    self._time_remaining[self._active] -= dt
 
-  if axes is not None:
-    # User specified axes explicitly.
-    target_axes = axes
-  elif isinstance(ranges, dict):
-    # Axes specified via dictionary keys.
-    target_axes = list(ranges.keys())
-  elif spec.default_axes is not None:
-    # Use field specification defaults.
-    target_axes = spec.default_axes
-  else:
-    # Randomize all axes.
-    if field_ndim > 1:
-      target_axes = list(range(model_field.shape[-1]))  # Last dimension
-    else:
-      target_axes = [0]  # Scalar field.
-
-  # Validate axes
-  if spec.valid_axes is not None:
-    invalid_axes = set(target_axes) - set(spec.valid_axes)
-    if invalid_axes:
-      raise ValueError(
-        f"Invalid axes {invalid_axes} for field. Valid axes: {spec.valid_axes}"
+    # Clear expired impulses and resample their interval timers.
+    expired = self._active & (self._time_remaining <= 0)
+    if expired.any():
+      expired_ids = expired.nonzero(as_tuple=False).squeeze(-1)
+      zeros = torch.zeros((len(expired_ids), self._num_bodies, 3), device=self._device)
+      self._asset.write_external_wrench_to_sim(
+        zeros, zeros, env_ids=expired_ids, body_ids=self._body_ids
       )
+      self._active[expired_ids] = False
+      self._time_remaining[expired_ids] = 0.0
+      self._interval_time_left[expired_ids] = self._sample_cooldown(len(expired_ids))
 
-  return target_axes
+    # Decrement interval timers.
+    self._interval_time_left -= dt
 
+    # Trigger new impulses for eligible envs.
+    eligible = (~self._active) & (self._interval_time_left <= 0)
+    if not eligible.any():
+      return
 
-def _prepare_axis_ranges(
-  ranges: Tuple[float, float] | Dict[int, Tuple[float, float]],
-  target_axes: list[int],
-  field: str,
-) -> Dict[int, Tuple[float, float]]:
-  """Convert ranges to a consistent dictionary format."""
-  if isinstance(ranges, tuple):
-    # Same range for all axes.
-    return {axis: ranges for axis in target_axes}
-  elif isinstance(ranges, dict):
-    # Validate that all target axes have ranges.
-    missing_axes = set(target_axes) - set(ranges.keys())
-    if missing_axes:
-      raise ValueError(
-        f"Missing ranges for axes {missing_axes} in field '{field}'. "
-        f"Required axes: {target_axes}"
+    trigger_ids = eligible.nonzero(as_tuple=False).squeeze(-1)
+    n = len(trigger_ids)
+
+    # Sample forces and torques.
+    size = (n, self._num_bodies, 3)
+    forces = sample_uniform(*force_range, size, self._device)
+    torques = sample_uniform(*torque_range, size, self._device)
+
+    # Adjust torque for off-CoM application point.
+    if body_point_offset is not None:
+      offset_local = torch.tensor(
+        body_point_offset, device=self._device, dtype=torch.float32
       )
-    return {axis: ranges[axis] for axis in target_axes}
-  else:
-    raise TypeError(f"ranges must be tuple or dict, got {type(ranges)}")
+      body_quat = self._asset.data.body_com_quat_w[trigger_ids][:, self._body_ids]
+      # Rotate offset into world frame: (n, num_bodies, 3).
+      offset_w = quat_apply(
+        body_quat.reshape(-1, 4), offset_local.expand(n * self._num_bodies, 3)
+      ).reshape(n, self._num_bodies, 3)
+      torques = torques + torch.cross(offset_w, forces, dim=-1)
 
-
-def _generate_random_values(
-  distribution: str,
-  axis_ranges: Dict[int, Tuple[float, float]],
-  indexed_data: torch.Tensor,
-  target_axes: list[int],
-  device,
-  operation: str,
-) -> torch.Tensor:
-  """Generate random values for the specified axes.
-
-  For scale/add operations, non-randomized axes use identity values (1.0 for
-  scale, 0.0 for add) to prevent modification. For abs operations, non-randomized
-  axes preserve their current values.
-  """
-  if operation == "scale":
-    result = torch.ones_like(indexed_data)
-  elif operation == "add":
-    result = torch.zeros_like(indexed_data)
-  else:
-    assert operation == "abs"
-    result = indexed_data.clone()
-
-  for axis in target_axes:
-    lower, upper = axis_ranges[axis]
-    lower_bound = torch.tensor([lower], device=device)
-    upper_bound = torch.tensor([upper], device=device)
-
-    if len(indexed_data.shape) > 2:  # Multi-dimensional field.
-      shape = (*indexed_data.shape[:-1], 1)  # Same shape but single axis.
-    else:
-      shape = indexed_data.shape
-
-    random_vals = _sample_distribution(
-      distribution, lower_bound, upper_bound, shape, device
+    self._asset.write_external_wrench_to_sim(
+      forces, torques, env_ids=trigger_ids, body_ids=self._body_ids
     )
 
-    if len(indexed_data.shape) > 2:
-      result[..., axis] = random_vals.squeeze(-1)
-    else:
-      result = random_vals
-
-  return result
-
-
-def _apply_operation(
-  model_field,
-  env_grid,
-  entity_grid,
-  indexed_data,
-  random_values,
-  operation,
-):
-  """Apply the randomization operation."""
-  if operation == "add":
-    model_field[env_grid, entity_grid] = indexed_data + random_values
-  elif operation == "scale":
-    model_field[env_grid, entity_grid] = indexed_data * random_values
-  elif operation == "abs":
-    model_field[env_grid, entity_grid] = random_values
-  else:
-    raise ValueError(f"Unknown operation: {operation}")
-
-
-def _sample_distribution(
-  distribution: str,
-  lower: torch.Tensor,
-  upper: torch.Tensor,
-  shape: tuple,
-  device: str,
-) -> torch.Tensor:
-  """Sample from the specified distribution."""
-  if distribution == "uniform":
-    return sample_uniform(lower, upper, shape, device=device)
-  elif distribution == "log_uniform":
-    return sample_log_uniform(lower, upper, shape, device=device)
-  elif distribution == "gaussian":
-    return sample_gaussian(lower, upper, shape, device=device)
-  else:
-    raise ValueError(f"Unknown distribution: {distribution}")
-
-
-@requires_model_fields("actuator_gainprm", "actuator_biasprm")
-def randomize_pd_gains(
-  env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor | None,
-  kp_range: Tuple[float, float],
-  kd_range: Tuple[float, float],
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-  distribution: Literal["uniform", "log_uniform"] = "uniform",
-  operation: Literal["scale", "abs"] = "scale",
-) -> None:
-  """Randomize PD stiffness and damping gains.
-
-  Args:
-    env: The environment.
-    env_ids: Environment IDs to randomize. If None, randomizes all environments.
-    kp_range: (min, max) for proportional gain randomization.
-    kd_range: (min, max) for derivative gain randomization.
-    asset_cfg: Asset configuration specifying which entity and actuators.
-    distribution: Distribution type ("uniform" or "log_uniform").
-    operation: "scale" multiplies default gains by sampled values, "abs" sets absolute
-      values. For "scale" operations, values are computed from stored defaults to
-      prevent accumulation when randomizing on reset.
-  """
-  from mjlab.actuator import (
-    BuiltinPositionActuator,
-    IdealPdActuator,
-    XmlPositionActuator,
-  )
-  from mjlab.actuator.delayed_actuator import DelayedActuator
-
-  asset: Entity = env.scene[asset_cfg.name]
-
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
-  else:
-    env_ids = env_ids.to(env.device, dtype=torch.int)
-
-  if isinstance(asset_cfg.actuator_ids, list):
-    actuators = [asset.actuators[i] for i in asset_cfg.actuator_ids]
-  elif isinstance(asset_cfg.actuator_ids, slice):
-    actuators = asset.actuators[asset_cfg.actuator_ids]
-  else:
-    actuators = [asset.actuators[asset_cfg.actuator_ids]]
-
-  # Unwrap DelayedActuators to access base actuators.
-  actuators = [
-    a.base_actuator if isinstance(a, DelayedActuator) else a for a in actuators
-  ]
-
-  for actuator in actuators:
-    ctrl_ids = actuator.global_ctrl_ids
-
-    kp_samples = _sample_distribution(
-      distribution,
-      torch.tensor(kp_range[0], device=env.device),
-      torch.tensor(kp_range[1], device=env.device),
-      (len(env_ids), len(ctrl_ids)),
-      env.device,
+    # Sample duration and set timers.
+    dur_low, dur_high = duration_s
+    self._time_remaining[trigger_ids] = (
+      torch.rand(n, device=self._device) * (dur_high - dur_low) + dur_low
     )
-    kd_samples = _sample_distribution(
-      distribution,
-      torch.tensor(kd_range[0], device=env.device),
-      torch.tensor(kd_range[1], device=env.device),
-      (len(env_ids), len(ctrl_ids)),
-      env.device,
-    )
+    self._active[trigger_ids] = True
 
-    if isinstance(actuator, (BuiltinPositionActuator, XmlPositionActuator)):
-      if operation == "scale":
-        # Use stored default values for scaling to prevent accumulation.
-        default_gainprm = env.sim.get_default_field("actuator_gainprm")
-        default_biasprm = env.sim.get_default_field("actuator_biasprm")
-        env.sim.model.actuator_gainprm[env_ids[:, None], ctrl_ids, 0] = (
-          default_gainprm[ctrl_ids, 0] * kp_samples
-        )
-        env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 1] = (
-          default_biasprm[ctrl_ids, 1] * kp_samples
-        )
-        env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 2] = (
-          default_biasprm[ctrl_ids, 2] * kd_samples
-        )
-      elif operation == "abs":
-        env.sim.model.actuator_gainprm[env_ids[:, None], ctrl_ids, 0] = kp_samples
-        env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 1] = -kp_samples
-        env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 2] = -kd_samples
+    # Resample interval timers.
+    self._interval_time_left[trigger_ids] = self._sample_cooldown(n)
 
-    elif isinstance(actuator, IdealPdActuator):
-      assert actuator.stiffness is not None
-      assert actuator.damping is not None
-      if operation == "scale":
-        # Use default gains for scaling to prevent accumulation.
-        assert actuator.default_stiffness is not None
-        assert actuator.default_damping is not None
-        actuator.set_gains(
-          env_ids,
-          kp=actuator.default_stiffness[env_ids] * kp_samples,
-          kd=actuator.default_damping[env_ids] * kd_samples,
-        )
-      elif operation == "abs":
-        actuator.set_gains(env_ids, kp=kp_samples, kd=kd_samples)
-
-    else:
-      raise TypeError(
-        f"randomize_pd_gains only supports BuiltinPositionActuator, XmlPositionActuator, "
-        f"and IdealPdActuator (optionally wrapped with DelayedActuator), "
-        f"got {type(actuator).__name__}"
-      )
-
-
-@requires_model_fields("actuator_forcerange")
-def randomize_effort_limits(
-  env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor | None,
-  effort_limit_range: Tuple[float, float],
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-  distribution: Literal["uniform", "log_uniform"] = "uniform",
-  operation: Literal["scale", "abs"] = "scale",
-) -> None:
-  """Randomize actuator effort limits.
-
-  Args:
-    env: The environment.
-    env_ids: Environment IDs to randomize. If None, randomizes all environments.
-    effort_limit_range: (min, max) for effort limit randomization.
-    asset_cfg: Asset configuration specifying which entity and actuators.
-    distribution: Distribution type ("uniform" or "log_uniform").
-    operation: "scale" multiplies existing limits, "abs" sets absolute values.
-  """
-  from mjlab.actuator import (
-    BuiltinPositionActuator,
-    IdealPdActuator,
-    XmlPositionActuator,
-  )
-
-  asset: Entity = env.scene[asset_cfg.name]
-
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
-  else:
-    env_ids = env_ids.to(env.device, dtype=torch.int)
-
-  if isinstance(asset_cfg.actuator_ids, list):
-    actuators = [asset.actuators[i] for i in asset_cfg.actuator_ids]
-  else:
-    actuators = asset.actuators[asset_cfg.actuator_ids]
-
-  if not isinstance(actuators, list):
-    actuators = [actuators]
-
-  for actuator in actuators:
-    ctrl_ids = actuator.global_ctrl_ids
-    num_actuators = len(ctrl_ids)
-
-    effort_samples = _sample_distribution(
-      distribution,
-      torch.tensor(effort_limit_range[0], device=env.device),
-      torch.tensor(effort_limit_range[1], device=env.device),
-      (len(env_ids), num_actuators),
-      env.device,
-    )
-
-    if isinstance(actuator, (BuiltinPositionActuator, XmlPositionActuator)):
-      if operation == "scale":
-        env.sim.model.actuator_forcerange[env_ids[:, None], ctrl_ids, 0] *= (
-          effort_samples
-        )
-        env.sim.model.actuator_forcerange[env_ids[:, None], ctrl_ids, 1] *= (
-          effort_samples
-        )
-      elif operation == "abs":
-        env.sim.model.actuator_forcerange[
-          env_ids[:, None], ctrl_ids, 0
-        ] = -effort_samples
-        env.sim.model.actuator_forcerange[env_ids[:, None], ctrl_ids, 1] = (
-          effort_samples
+  def debug_vis(self, visualizer: DebugVisualizer) -> None:
+    """Draw arrows for active impulse forces."""
+    if not self._active.any():
+      return
+    viz = self._viz_cfg
+    min_sq = viz.min_force * viz.min_force
+    wrench = self._asset.data.body_external_wrench  # (nworld, nbody, 6)
+    com_pos = self._asset.data.body_com_pos_w  # (nworld, nbody, 3)
+    offset = self._body_point_offset
+    com_quat = self._asset.data.body_com_quat_w if offset is not None else None
+    for env_idx in visualizer.get_env_indices(self._num_envs):
+      if not self._active[env_idx]:
+        continue
+      for i in range(wrench.shape[1]):
+        force = wrench[env_idx, i, :3]
+        if (force * force).sum().item() < min_sq:
+          continue
+        force_np = force.cpu().numpy()
+        start_np = com_pos[env_idx, i].cpu().numpy()
+        if offset is not None and com_quat is not None:
+          offset_w = quat_apply(com_quat[env_idx, i], offset)
+          start_np = start_np + offset_w.cpu().numpy()
+        end_np = start_np + force_np * viz.scale
+        visualizer.add_arrow(
+          start=start_np,
+          end=end_np,
+          color=viz.rgba,
+          width=viz.width,
         )
 
-    elif isinstance(actuator, IdealPdActuator):
-      assert actuator.force_limit is not None
-      if operation == "scale":
-        current_limit = actuator.force_limit[env_ids].clone()
-        actuator.set_effort_limit(env_ids, effort_limit=current_limit * effort_samples)
-      elif operation == "abs":
-        actuator.set_effort_limit(env_ids, effort_limit=effort_samples)
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
 
-    else:
-      raise TypeError(
-        f"randomize_effort_limits only supports BuiltinPositionActuator, XmlPositionActuator, "
-        f"and IdealPdActuator, got {type(actuator).__name__}"
-      )
+    if self._active[env_ids].any():
+      if isinstance(env_ids, slice):
+        active_ids = self._active.nonzero(as_tuple=False).squeeze(-1)
+      else:
+        active_ids = env_ids[self._active[env_ids]]
+      if len(active_ids) > 0:
+        zeros = torch.zeros(
+          (len(active_ids), self._num_bodies, 3),
+          device=self._device,
+        )
+        self._asset.write_external_wrench_to_sim(
+          zeros, zeros, env_ids=active_ids, body_ids=self._body_ids
+        )
 
-
-def randomize_encoder_bias(
-  env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor | None,
-  bias_range: Tuple[float, float],
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> None:
-  """Randomize encoder bias to simulate joint encoder calibration errors.
-
-  See docs/source/randomization.rst for details on how encoder bias works.
-  """
-  asset: Entity = env.scene[asset_cfg.name]
-
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
-  else:
-    env_ids = env_ids.to(env.device, dtype=torch.int)
-
-  joint_ids = asset_cfg.joint_ids
-  if isinstance(joint_ids, slice):
-    num_joints = asset.num_joints
-    joint_ids_tensor = torch.arange(num_joints, device=env.device)
-  else:
-    joint_ids_tensor = torch.tensor(joint_ids, device=env.device)
-
-  num_joints = len(joint_ids_tensor)
-  bias_samples = sample_uniform(
-    torch.tensor(bias_range[0], device=env.device),
-    torch.tensor(bias_range[1], device=env.device),
-    (len(env_ids), num_joints),
-    env.device,
-  )
-
-  if isinstance(joint_ids, slice):
-    asset.data.encoder_bias[env_ids] = bias_samples
-  else:
-    asset.data.encoder_bias[env_ids[:, None], joint_ids_tensor] = bias_samples
-
-
-def sync_actuator_delays(
-  env: ManagerBasedRlEnv,
-  env_ids: torch.Tensor | None,
-  lag_range: Tuple[int, int],
-  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> None:
-  """Synchronize delay lags across all delayed actuators.
-
-  Samples a single lag value per environment and applies it to all delayed
-  actuators. Useful for simulating the same delay across actuator groups.
-
-  Args:
-    env: The environment.
-    env_ids: Environment IDs to set. If None, sets all environments.
-    lag_range: (min_lag, max_lag) range for sampling lag values in physics
-      timesteps.
-    asset_cfg: Asset configuration specifying which entity and actuators.
-  """
-  from mjlab.actuator.delayed_actuator import DelayedActuator
-
-  asset: Entity = env.scene[asset_cfg.name]
-
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
-  else:
-    env_ids = env_ids.to(env.device, dtype=torch.long)
-
-  if isinstance(asset_cfg.actuator_ids, list):
-    actuators = [asset.actuators[i] for i in asset_cfg.actuator_ids]
-  elif isinstance(asset_cfg.actuator_ids, slice):
-    actuators = asset.actuators[asset_cfg.actuator_ids]
-  else:
-    actuators = [asset.actuators[asset_cfg.actuator_ids]]
-
-  # Filter to only delayed actuators.
-  delayed_actuators = [a for a in actuators if isinstance(a, DelayedActuator)]
-
-  if not delayed_actuators:
-    return
-
-  # Sample one lag per environment (shared across all actuators).
-  lags = torch.randint(
-    lag_range[0],
-    lag_range[1] + 1,
-    (len(env_ids),),
-    device=env.device,
-    dtype=torch.long,
-  )
-
-  # Apply the same lag to all delayed actuators.
-  for actuator in delayed_actuators:
-    actuator.set_lags(lags, env_ids)
+    n = self._num_envs if isinstance(env_ids, slice) else len(env_ids)
+    self._time_remaining[env_ids] = 0.0
+    self._interval_time_left[env_ids] = self._sample_cooldown(n)
+    self._active[env_ids] = False

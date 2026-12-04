@@ -24,14 +24,32 @@ from mjlab.terrains.terrain_generator import (
 )
 from mjlab.terrains.utils import find_flat_patches_from_heightfield
 
+# Smallest positive hfield elevation/base size, in meters. MuJoCo rejects
+# non-positive hfield sizes, so flat heightfields (difficulty 0) are clamped to
+# this instead of zero.
+_MIN_HFIELD_HEIGHT = 1e-3
+
+# Physical height (meters) that maps to full color saturation. Heights are
+# colored on this fixed absolute scale rather than normalized per patch, so a
+# given height reads the same color across every terrain and small-amplitude
+# terrain stays gently tinted instead of stretching into rainbow noise.
+_COLOR_SCALE = 0.75
+
 
 def color_by_height(
   spec: mujoco.MjSpec,
   noise: np.ndarray,
   unique_id: str,
-  normalized_elevation: np.ndarray,
+  physical_heights: np.ndarray,
   texture_size: int = 128,
 ) -> str:
+  """Build a height-colored texture for a heightfield.
+
+  Diverging colormap anchored at the ground plane (z=0): cool blue below ground,
+  green at z=0, warm red above. ``physical_heights`` is the surface height of
+  each cell in meters relative to z=0; it is colored on the fixed ``_COLOR_SCALE``
+  so color encodes absolute height consistently across all terrains.
+  """
   texture_name = f"hf_texture_{unique_id}"
   texture = spec.add_texture(
     name=texture_name,
@@ -40,16 +58,20 @@ def color_by_height(
     height=texture_size,
   )
 
-  texture_elevation = ndimage.zoom(
-    normalized_elevation,
+  texture_height = ndimage.zoom(
+    physical_heights,
     (texture_size / noise.shape[0], texture_size / noise.shape[1]),
     order=1,
   )
-  texture_elevation = np.asarray(texture_elevation)
+  texture_height = np.asarray(texture_height)
 
-  hue = 0.5 - texture_elevation * 0.45
-  saturation = 0.6 - texture_elevation * 0.2
-  value = 0.4 + texture_elevation * 0.3
+  # Signed deviation from the ground plane in [-1, 1] on a fixed absolute scale.
+  signed = np.clip(texture_height / _COLOR_SCALE, -1.0, 1.0)
+
+  # signed=+1 -> hue 0.0 (red, high), 0 -> 0.33 (green, ground), -1 -> 0.66 (blue, low).
+  hue = 0.33 - 0.33 * signed
+  saturation = 0.45 + 0.25 * np.abs(signed)
+  value = 0.45 + 0.25 * np.abs(signed)
 
   c = value * saturation
   x = c * (1 - np.abs((hue * 6) % 2 - 1))
@@ -100,6 +122,70 @@ def color_by_height(
   material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = texture_name
 
   return material_name
+
+
+def _fractal_perlin_noise_2d(
+  x_size: int,
+  y_size: int,
+  rng: np.random.Generator,
+  octaves: int = 4,
+  persistence: float = 0.5,
+  lacunarity: float = 2.0,
+  scale: float = 1.0,
+) -> np.ndarray:
+  """Generate 2D fractal Perlin noise."""
+
+  def lerp(a, b, x):
+    return a + x * (b - a)
+
+  def fade(t):
+    return t * t * t * (t * (t * 6 - 15) + 10)
+
+  def gradient(h, x, y):
+    h = h % 4
+    return np.where(
+      h == 0,
+      x + y,
+      np.where(h == 1, x - y, np.where(h == 2, -x + y, -x - y)),
+    )
+
+  def perlin(x, y, p):
+    xi = x.astype(int) % 256
+    yi = y.astype(int) % 256
+    xf = x - x.astype(int)
+    yf = y - y.astype(int)
+    u = fade(xf)
+    v = fade(yf)
+
+    n00 = gradient(p[p[xi] + yi], xf, yf)
+    n01 = gradient(p[p[xi] + yi + 1], xf, yf - 1)
+    n11 = gradient(p[p[xi + 1] + yi + 1], xf - 1, yf - 1)
+    n10 = gradient(p[p[xi + 1] + yi], xf - 1, yf)
+
+    x1 = lerp(n00, n10, u)
+    x2 = lerp(n01, n11, u)
+    return lerp(x1, x2, v)
+
+  p = np.arange(256, dtype=int)
+  rng.shuffle(p)
+  p = np.stack([p, p]).flatten()
+
+  noise = np.zeros((x_size, y_size))
+  amplitude = 1.0
+  frequency = scale
+  total_amplitude = 0.0
+
+  x = np.linspace(0, x_size, x_size, endpoint=False)
+  y = np.linspace(0, y_size, y_size, endpoint=False)
+  xx, yy = np.meshgrid(x, y, indexing="ij")
+
+  for _ in range(octaves):
+    noise += amplitude * perlin(xx * frequency / x_size, yy * frequency / y_size, p)
+    total_amplitude += amplitude
+    amplitude *= persistence
+    frequency *= lacunarity
+
+  return noise / total_amplitude
 
 
 def _compute_flat_patches(
@@ -254,7 +340,7 @@ class HfPyramidSlopedTerrainCfg(SubTerrainCfg):
       ],
       nrow=noise.shape[0],
       ncol=noise.shape[1],
-      userdata=normalized_elevation.flatten().astype(np.float32),
+      userdata=normalized_elevation.flatten().astype(np.float32).tolist(),
     )
 
     if self.inverted:
@@ -262,7 +348,8 @@ class HfPyramidSlopedTerrainCfg(SubTerrainCfg):
     else:
       hfield_z_offset = 0
 
-    material_name = color_by_height(spec, noise, unique_id, normalized_elevation)
+    physical_heights = hfield_z_offset + normalized_elevation * max_physical_height
+    material_name = color_by_height(spec, noise, unique_id, physical_heights)
 
     hfield_geom = body.add_geom(
       type=mujoco.mjtGeom.mjGEOM_HFIELD,
@@ -314,13 +401,23 @@ class HfRandomUniformTerrainCfg(SubTerrainCfg):
   border_width: float = 0.0
   """Width of the flat border around the terrain edges, in meters. Must be >=
   horizontal_scale if non-zero."""
+  scale_with_difficulty: bool = False
+  """If False (default), the roughness is fixed and ``difficulty`` is ignored,
+  matching upstream behavior. If True, the noise amplitude scales linearly with
+  difficulty (flat at 0, full ``noise_range`` at 1) so the terrain progresses in
+  a curriculum."""
 
   def function(
     self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator
   ) -> TerrainOutput:
-    del difficulty  # Unused.
-
     body = spec.body("terrain")
+
+    # When difficulty scaling is enabled, ramp the noise amplitude from flat (0)
+    # to the full configured range (1). Otherwise use the full range regardless
+    # of difficulty (difficulty is ignored).
+    scale = difficulty if self.scale_with_difficulty else 1.0
+    noise_lo = self.noise_range[0] * scale
+    noise_hi = self.noise_range[1] * scale
 
     if self.border_width > 0 and self.border_width < self.horizontal_scale:
       raise ValueError(
@@ -355,8 +452,8 @@ class HfRandomUniformTerrainCfg(SubTerrainCfg):
       width_downsampled = int(inner_size[0] / downsampled_scale)
       length_downsampled = int(inner_size[1] / downsampled_scale)
 
-      height_min = int(self.noise_range[0] / self.vertical_scale)
-      height_max = int(self.noise_range[1] / self.vertical_scale)
+      height_min = int(noise_lo / self.vertical_scale)
+      height_max = int(noise_hi / self.vertical_scale)
       height_step = int(self.noise_step / self.vertical_scale)
 
       height_range = np.arange(height_min, height_max + height_step, height_step)
@@ -379,8 +476,8 @@ class HfRandomUniformTerrainCfg(SubTerrainCfg):
     else:
       width_downsampled = int(self.size[0] / downsampled_scale)
       length_downsampled = int(self.size[1] / downsampled_scale)
-      height_min = int(self.noise_range[0] / self.vertical_scale)
-      height_max = int(self.noise_range[1] / self.vertical_scale)
+      height_min = int(noise_lo / self.vertical_scale)
+      height_max = int(noise_hi / self.vertical_scale)
       height_step = int(self.noise_step / self.vertical_scale)
 
       height_range = np.arange(height_min, height_max + height_step, height_step)
@@ -422,10 +519,11 @@ class HfRandomUniformTerrainCfg(SubTerrainCfg):
       ],
       nrow=noise.shape[0],
       ncol=noise.shape[1],
-      userdata=normalized_elevation.flatten().astype(np.float32),
+      userdata=normalized_elevation.flatten().astype(np.float32).tolist(),
     )
 
-    material_name = color_by_height(spec, noise, unique_id, normalized_elevation)
+    physical_heights = normalized_elevation * max_physical_height
+    material_name = color_by_height(spec, noise, unique_id, physical_heights)
 
     hfield_geom = body.add_geom(
       type=mujoco.mjtGeom.mjGEOM_HFIELD,
@@ -434,7 +532,7 @@ class HfRandomUniformTerrainCfg(SubTerrainCfg):
       material=material_name,
     )
 
-    spawn_height = (self.noise_range[0] + self.noise_range[1]) / 2
+    spawn_height = (noise_lo + noise_hi) / 2
     origin = np.array([self.size[0] / 2, self.size[1] / 2, spawn_height])
 
     flat_patches = _compute_flat_patches(
@@ -549,10 +647,14 @@ class HfWaveTerrainCfg(SubTerrainCfg):
       ],
       nrow=noise.shape[0],
       ncol=noise.shape[1],
-      userdata=normalized_elevation.flatten().astype(np.float32),
+      userdata=normalized_elevation.flatten().astype(np.float32).tolist(),
     )
 
-    material_name = color_by_height(spec, noise, unique_id, normalized_elevation)
+    # The wave oscillates around z=0 (geom is offset down by half the range).
+    physical_heights = (
+      normalized_elevation * max_physical_height - max_physical_height / 2
+    )
+    material_name = color_by_height(spec, noise, unique_id, physical_heights)
 
     hfield_geom = body.add_geom(
       type=mujoco.mjtGeom.mjGEOM_HFIELD,
@@ -709,7 +811,7 @@ class HfDiscreteObstaclesTerrainCfg(SubTerrainCfg):
       ],
       nrow=noise.shape[0],
       ncol=noise.shape[1],
-      userdata=normalized_elevation.flatten().astype(np.float32),
+      userdata=normalized_elevation.flatten().astype(np.float32).tolist(),
     )
 
     # For "choice" mode, obstacles can be negative (pits), so offset the
@@ -719,7 +821,9 @@ class HfDiscreteObstaclesTerrainCfg(SubTerrainCfg):
     else:
       hfield_z_offset = 0
 
-    material_name = color_by_height(spec, noise, unique_id, normalized_elevation)
+    # Physical surface height per cell (pits negative, bumps positive about z=0).
+    physical_heights = hfield_z_offset + normalized_elevation * max_physical_height
+    material_name = color_by_height(spec, noise, unique_id, physical_heights)
 
     hfield_geom = body.add_geom(
       type=mujoco.mjtGeom.mjGEOM_HFIELD,
@@ -741,6 +845,135 @@ class HfDiscreteObstaclesTerrainCfg(SubTerrainCfg):
       self.vertical_scale,
       self.horizontal_scale,
       hfield_z_offset,
+      self.flat_patch_sampling,
+      rng,
+    )
+
+    geom = TerrainGeometry(geom=hfield_geom, hfield=field)
+    return TerrainOutput(origin=origin, geometries=[geom], flat_patches=flat_patches)
+
+
+@dataclass(kw_only=True)
+class HfPerlinNoiseTerrainCfg(SubTerrainCfg):
+  height_range: tuple[float, float]
+  octaves: int = 4
+  persistence: float = 0.5
+  lacunarity: float = 2.0
+  scale: float = 10.0
+  horizontal_scale: float = 0.1
+  resolution: float = 0.05
+  base_thickness_ratio: float = 1.0
+  border_width: float = 0.0
+
+  def function(
+    self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator
+  ) -> TerrainOutput:
+    body = spec.body("terrain")
+
+    if self.border_width > 0 and self.border_width < self.horizontal_scale:
+      raise ValueError(
+        f"Border width ({self.border_width}) must be >= "
+        f"horizontal_scale ({self.horizontal_scale})"
+      )
+
+    target_height = self.height_range[0] + difficulty * (
+      self.height_range[1] - self.height_range[0]
+    )
+
+    # Resolution is the pixel size (distance between grid points).
+    grid_spacing = self.resolution
+
+    # Feature scale is affected by both 'scale' and 'horizontal_scale'.
+    # A larger horizontal_scale means larger features (stretched out).
+    effective_scale = self.scale * (self.resolution / self.horizontal_scale)
+
+    border_pixels = int(self.border_width / grid_spacing)
+    width_pixels = int(self.size[0] / grid_spacing)
+    length_pixels = int(self.size[1] / grid_spacing)
+
+    if border_pixels > 0:
+      inner_width_pixels = width_pixels - 2 * border_pixels
+      inner_length_pixels = length_pixels - 2 * border_pixels
+      noise_raw = _fractal_perlin_noise_2d(
+        inner_width_pixels,
+        inner_length_pixels,
+        rng,
+        octaves=self.octaves,
+        persistence=self.persistence,
+        lacunarity=self.lacunarity,
+        scale=effective_scale,
+      )
+      # Normalize to [0, 1]
+      noise_min, noise_max = noise_raw.min(), noise_raw.max()
+      noise_range = noise_max - noise_min if noise_max > noise_min else 1.0
+      inner_normalized = (noise_raw - noise_min) / noise_range
+
+      normalized_elevation = np.zeros((width_pixels, length_pixels), dtype=np.float32)
+      normalized_elevation[
+        border_pixels:-border_pixels,
+        border_pixels:-border_pixels,
+      ] = inner_normalized
+    else:
+      noise_raw = _fractal_perlin_noise_2d(
+        width_pixels,
+        length_pixels,
+        rng,
+        octaves=self.octaves,
+        persistence=self.persistence,
+        lacunarity=self.lacunarity,
+        scale=effective_scale,
+      )
+      noise_min, noise_max = noise_raw.min(), noise_raw.max()
+      noise_range = noise_max - noise_min if noise_max > noise_min else 1.0
+      normalized_elevation = ((noise_raw - noise_min) / noise_range).astype(np.float32)
+
+    # MuJoCo requires positive hfield elevation and base sizes. At difficulty 0
+    # (target_height == 0) the surface is flat; clamp to a small positive height
+    # so compilation does not fail with "size parameter is not positive".
+    max_physical_height = max(target_height, _MIN_HFIELD_HEIGHT)
+    base_thickness = max(
+      max_physical_height * self.base_thickness_ratio, _MIN_HFIELD_HEIGHT
+    )
+
+    unique_id = uuid.uuid4().hex
+    field = spec.add_hfield(
+      name=f"hfield_{unique_id}",
+      size=[
+        self.size[0] / 2,
+        self.size[1] / 2,
+        max_physical_height,
+        base_thickness,
+      ],
+      nrow=normalized_elevation.shape[0],
+      ncol=normalized_elevation.shape[1],
+      userdata=normalized_elevation.flatten().tolist(),
+    )
+
+    physical_heights = normalized_elevation * max_physical_height
+    material_name = color_by_height(
+      spec, normalized_elevation, unique_id, physical_heights
+    )
+
+    hfield_geom = body.add_geom(
+      type=mujoco.mjtGeom.mjGEOM_HFIELD,
+      hfieldname=field.name,
+      pos=[
+        self.size[0] / 2,
+        self.size[1] / 2,
+        0,
+      ],
+      material=material_name,
+    )
+
+    spawn_height = max_physical_height
+    origin = np.array([self.size[0] / 2, self.size[1] / 2, spawn_height])
+
+    # For flat patches, we pass the absolute physical heights.
+    flat_patches = _compute_flat_patches(
+      normalized_elevation * max_physical_height,
+      1.0,  # vertical_scale is 1.0 because we already have physical heights
+      grid_spacing,
+      0,
       self.flat_patch_sampling,
       rng,
     )

@@ -6,15 +6,15 @@ import json
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import torch
 import tyro
 import wandb
-from rsl_rl.runners import OnPolicyRunner
 
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.rl import RslRlVecEnvWrapper
+from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
 from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.tasks.tracking.mdp import MotionCommandCfg
 from mjlab.tasks.tracking.mdp.commands import MotionCommand
@@ -35,12 +35,16 @@ class EvaluateConfig:
 
   wandb_run_path: str
   """W&B run path in format 'entity/project/run_id'."""
+  wandb_checkpoint_name: str | None = None
+  """Optional checkpoint name within the W&B run to load (e.g. 'model_4000.pt')."""
   num_envs: int = 1024
   """Number of parallel environments (= number of episodes to evaluate)."""
   device: str | None = None
   """Device to run on. Defaults to CUDA if available."""
   output_file: str | None = None
   """Optional path to save metrics as JSON."""
+  log_root: str = "logs/rsl_rl"
+  """Root directory under which experiment logs are written."""
 
 
 def run_evaluate(task_id: str, cfg: EvaluateConfig) -> dict[str, float]:
@@ -66,18 +70,20 @@ def run_evaluate(task_id: str, cfg: EvaluateConfig) -> dict[str, float]:
 
   # Evaluation config.
   motion_cmd.sampling_mode = "start"
-  env_cfg.observations["policy"].enable_corruption = True
+  env_cfg.observations["actor"].enable_corruption = True
   env_cfg.events.pop("push_robot", None)
   env_cfg.scene.num_envs = cfg.num_envs
 
   env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
   env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
-  log_root_path = (Path("logs") / "rsl_rl" / agent_cfg.experiment_name).resolve()
-  resume_path, _ = get_wandb_checkpoint_path(log_root_path, Path(cfg.wandb_run_path))
+  log_root_path = (Path(cfg.log_root) / agent_cfg.experiment_name).resolve()
+  resume_path, _ = get_wandb_checkpoint_path(
+    log_root_path, Path(cfg.wandb_run_path), cfg.wandb_checkpoint_name
+  )
   print(f"[INFO] Loading checkpoint: {resume_path}")
 
-  runner_cls = load_runner_cls(task_id) or OnPolicyRunner
+  runner_cls = load_runner_cls(task_id) or MjlabOnPolicyRunner
   runner = runner_cls(env, asdict(agent_cfg), device=device)
   runner.load(str(resume_path), map_location=device)
   policy = runner.get_inference_policy(device=device)
@@ -92,35 +98,61 @@ def run_evaluate(task_id: str, cfg: EvaluateConfig) -> dict[str, float]:
   all_joint_vel_error: list[torch.Tensor] = []
   all_ee_pos_error: list[torch.Tensor] = []
   all_ee_ori_error: list[torch.Tensor] = []
+  all_active: list[torch.Tensor] = []
 
   done_envs = torch.zeros(cfg.num_envs, dtype=torch.bool, device=device)
   success = torch.zeros(cfg.num_envs, dtype=torch.bool, device=device)
 
   obs = env.get_observations()
-  env.unwrapped.command_manager.compute(dt=env.unwrapped.step_dt)
 
   print(f"[INFO] Running {cfg.num_envs} evaluation episodes...")
 
   step = 0
   while not done_envs.all():
+    # Snapshot the reference frame the upcoming step will be scored against.
+    # env.step computes the reward (against the current reference) and only
+    # afterwards advances the command's motion frame, so reading the
+    # reference after stepping would pair the robot with the *next* frame.
+    # We snapshot here and pair it with the post-step robot state below,
+    # matching how the reward is computed.
+    ref = SimpleNamespace(
+      num_envs=command.num_envs,
+      device=command.device,
+      cfg=command.cfg,
+      body_pos_w=command.body_pos_w.clone(),
+      body_pos_relative_w=command.body_pos_relative_w.clone(),
+      body_quat_relative_w=command.body_quat_relative_w.clone(),
+      joint_vel=command.joint_vel.clone(),
+    )
+
     with torch.no_grad():
       actions = policy(obs)
     obs, _, dones, _ = env.step(actions)
 
-    # Compute metrics for active envs.
+    # Pair the snapshotted reference with the post-step robot state.
+    ref.robot_body_pos_w = command.robot_body_pos_w
+    ref.robot_body_quat_w = command.robot_body_quat_w
+    ref.robot_joint_vel = command.robot_joint_vel
+    ref_command = cast(MotionCommand, ref)
+
+    # Accumulate metrics for envs still running this step. active.any() is
+    # always true here: the loop runs only while some env is not done, and
+    # done_envs is updated below after this point.
     active = ~done_envs
-    if active.any():
-      all_mpkpe.append(torch.where(active, compute_mpkpe(command), 0.0))
-      all_r_mpkpe.append(torch.where(active, compute_root_relative_mpkpe(command), 0.0))
-      all_joint_vel_error.append(
-        torch.where(active, compute_joint_velocity_error(command), 0.0)
-      )
-      all_ee_pos_error.append(
-        torch.where(active, compute_ee_position_error(command, ee_body_names), 0.0)
-      )
-      all_ee_ori_error.append(
-        torch.where(active, compute_ee_orientation_error(command, ee_body_names), 0.0)
-      )
+    all_active.append(active.float())
+    all_mpkpe.append(torch.where(active, compute_mpkpe(ref_command), 0.0))
+    all_r_mpkpe.append(
+      torch.where(active, compute_root_relative_mpkpe(ref_command), 0.0)
+    )
+    all_joint_vel_error.append(
+      torch.where(active, compute_joint_velocity_error(ref_command), 0.0)
+    )
+    all_ee_pos_error.append(
+      torch.where(active, compute_ee_position_error(ref_command, ee_body_names), 0.0)
+    )
+    all_ee_ori_error.append(
+      torch.where(active, compute_ee_orientation_error(ref_command, ee_body_names), 0.0)
+    )
 
     # Track completions.
     terminated = env.unwrapped.termination_manager.terminated
@@ -137,7 +169,7 @@ def run_evaluate(task_id: str, cfg: EvaluateConfig) -> dict[str, float]:
       )
     step += 1
 
-  # Compute mean metrics.
+  # Compute mean metrics over the steps each env was active.
   stacks = [
     all_mpkpe,
     all_r_mpkpe,
@@ -146,7 +178,7 @@ def run_evaluate(task_id: str, cfg: EvaluateConfig) -> dict[str, float]:
     all_ee_ori_error,
   ]
   stacks = [torch.stack(s, dim=0) for s in stacks]
-  active_steps = (stacks[0] != 0).sum(dim=0).float().clamp(min=1)
+  active_steps = torch.stack(all_active, dim=0).sum(dim=0).clamp(min=1)
   means = [s.sum(dim=0) / active_steps for s in stacks]
 
   metrics = {

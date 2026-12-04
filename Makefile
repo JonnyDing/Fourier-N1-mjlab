@@ -1,6 +1,10 @@
 .PHONY: sync
 sync:
-	uv sync --all-extras --all-packages --group dev
+	uv sync --all-packages --extra cu128 --group dev
+
+.PHONY: sync-cpu
+sync-cpu:
+	uv sync --all-packages --extra cpu --group dev
 
 .PHONY: format
 format:
@@ -11,6 +15,10 @@ format:
 type:
 	uv run ty check
 	uv run pyright
+
+.PHONY: stubs
+stubs:
+	bash typings/generate_mujoco_stubs.sh
 
 .PHONY: check
 check: format type
@@ -37,13 +45,21 @@ test-all: check test
 .PHONY: build
 build:
 	uv build
-	uv run --isolated --no-project --with dist/*.whl --with git+https://github.com/google-deepmind/mujoco_warp tests/smoke_test.py
-	uv run --isolated --no-project --with dist/*.tar.gz --with git+https://github.com/google-deepmind/mujoco_warp tests/smoke_test.py
+	uv run --isolated --no-project --with dist/*.whl tests/smoke_test.py
+	uv run --isolated --no-project --with dist/*.tar.gz tests/smoke_test.py
 	@echo "Build and import test successful"
 
 .PHONY: docs
 docs:
-	uv run --extra docs sphinx-build docs docs/_build
+	uv run --group docs sphinx-build -j auto docs docs/_build
+
+.PHONY: docs-multiversion
+docs-multiversion:
+	uv run --group docs sphinx-multiversion docs docs/_build
+
+.PHONY: docs-watch
+docs-watch:
+	uv run --group docs sphinx-autobuild -j auto docs docs/_build
 
 .PHONY: publish-test
 publish-test: build
